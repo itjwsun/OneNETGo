@@ -6,6 +6,12 @@ export const TOKEN_VERSION = '2018-10-31'
 export const THING_MODEL_VERSION = '1.0'
 export const PROTOCOL = 'http'
 
+export const DEFAULT_CONCURRENCY = 8
+export const CONCURRENCY_OPTIONS = [1, 4, 8, 16, 32]
+export const DISPATCH_MAX_RETRIES = 2
+export const DISPATCH_RETRY_DELAY_MS = 300
+export const DISPATCH_DETAIL_LIMIT = 40
+
 export const METHOD_OPTIONS = [
   { value: 'sha1', label: 'HMAC-SHA1', note: '文档示例默认算法' },
   { value: 'sha256', label: 'HMAC-SHA256', note: '安全性更高' },

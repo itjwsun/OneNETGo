@@ -1,5 +1,6 @@
 import vue from '@vitejs/plugin-vue'
 import { defineConfig } from 'vite'
+import { platformBatchPlugin } from './server/batchApi.js'
 import { onenetProxyPlugin } from './server/onenetProxy.js'
 import { platformStorePlugin } from './server/platformStore.js'
 import { ONENET_TEST_ORIGIN } from './src/config.js'
@@ -22,7 +23,7 @@ const apiProxy = {
 }
 
 export default defineConfig({
-  plugins: [vue(), onenetProxyPlugin(), platformStorePlugin()],
+  plugins: [vue(), onenetProxyPlugin(), platformStorePlugin(), platformBatchPlugin()],
   server: {
     port: 5173,
     proxy: apiProxy,

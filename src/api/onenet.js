@@ -159,6 +159,32 @@ function measureNow() {
   return globalThis.performance?.now ? globalThis.performance.now() : Date.now()
 }
 
+const TOKEN_CACHE_LIMIT = 5000
+const TOKEN_EXPIRY_MARGIN_SECONDS = 60
+const tokenCache = new Map()
+
+function readCachedToken(key, nowSeconds) {
+  const entry = tokenCache.get(key)
+  if (!entry) return null
+  if (entry.info.et - TOKEN_EXPIRY_MARGIN_SECONDS <= nowSeconds) {
+    tokenCache.delete(key)
+    return null
+  }
+  return entry.info
+}
+
+function writeCachedToken(key, info) {
+  if (tokenCache.size >= TOKEN_CACHE_LIMIT) {
+    const oldestKey = tokenCache.keys().next().value
+    tokenCache.delete(oldestKey)
+  }
+  tokenCache.set(key, { info })
+}
+
+export function clearTokenCache() {
+  tokenCache.clear()
+}
+
 export async function sendThingReport({
   baseUrl,
   productId,
@@ -180,14 +206,22 @@ export async function sendThingReport({
   const fetcher = fetchImpl || globalThis.fetch
   if (typeof fetcher !== 'function') throw new Error('当前运行环境不支持 fetch')
 
-  const tokenInfo = await generateToken({
-    productId,
-    deviceName,
-    productKey,
-    method,
-    ttlSeconds,
-    nowSeconds,
-  })
+  const tokenNowSeconds = nowSeconds === undefined ? Date.now() / 1000 : Number(nowSeconds)
+  const tokenCacheKey = `${productId}|${deviceName}|${method}|${ttlSeconds}`
+  let tokenInfo = readCachedToken(tokenCacheKey, tokenNowSeconds)
+  if (!tokenInfo) {
+    tokenInfo = await generateToken({
+      productId,
+      deviceName,
+      productKey,
+      method,
+      ttlSeconds,
+      nowSeconds,
+    })
+    if (tokenNowSeconds + TOKEN_EXPIRY_MARGIN_SECONDS < tokenInfo.et) {
+      writeCachedToken(tokenCacheKey, tokenInfo)
+    }
+  }
   const base = validateBaseUrl(baseUrl)
   const { topic, pathAndQuery } = buildReportPathAndQuery(productId, deviceName, kind, protocol)
   const logicalUrl = `${base}${pathAndQuery}`

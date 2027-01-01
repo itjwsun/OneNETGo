@@ -321,20 +321,6 @@ export function createTargetConfig(system, product, device) {
   }
 }
 
-export function collectSelectedTargets(systems, kind = 'property') {
-  const targets = []
-  for (const system of Array.isArray(systems) ? systems : []) {
-    for (const product of Array.isArray(system?.products) ? system.products : []) {
-      for (const device of Array.isArray(product?.devices) ? product.devices : []) {
-        const selected =
-          kind === 'event' ? device.eventSelected !== false : device.propertySelected !== false
-        if (selected) targets.push(createTargetConfig(system, product, device))
-      }
-    }
-  }
-  return targets
-}
-
 export function getHierarchyStats(systems) {
   const stats = {
     systemCount: 0,

@@ -1,11 +1,17 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { runLimited } from './api/dispatchPool.js'
 import { sendThingReport, shouldUseProxy } from './api/onenet.js'
 import { generateToken } from './api/token.js'
 import { fetchStoredState, saveStoredState } from './api/storage.js'
-import { THING_MODEL_VERSION } from './config.js'
 import {
-  collectSelectedTargets,
+  DEFAULT_CONCURRENCY,
+  DISPATCH_DETAIL_LIMIT,
+  DISPATCH_MAX_RETRIES,
+  DISPATCH_RETRY_DELAY_MS,
+  THING_MODEL_VERSION,
+} from './config.js'
+import {
   createDevice,
   createProduct,
   createSystem,
@@ -18,6 +24,7 @@ import {
 } from './platforms.js'
 import { getEffectiveThingModel, getModelSignature } from './thingModel.js'
 import ConfigPanel from './components/ConfigPanel.vue'
+import BatchPanel from './components/BatchPanel.vue'
 import EventPanel from './components/EventPanel.vue'
 import HierarchyPanel from './components/HierarchyPanel.vue'
 import PropertyPanel from './components/PropertyPanel.vue'
@@ -63,21 +70,30 @@ const activeSelectedCount = computed(() =>
 )
 const incompatibleTargets = computed(() => {
   const signature = getModelSignature(activeModel.value)
-  return collectSelectedTargets(systems, activeTab.value).filter(
-    (target) => getModelSignature(getEffectiveThingModel(target)) !== signature,
-  )
-})
-const incompatibleTargetNames = computed(() => {
   const names = []
   const seen = new Set()
-  for (const target of incompatibleTargets.value) {
-    const key = `${target.systemId}:${target.productRowId}`
-    if (seen.has(key)) continue
-    seen.add(key)
-    names.push(target.productContext)
+  let scannedProducts = 0
+  outer: for (const system of systems) {
+    for (const product of system.products || []) {
+      scannedProducts += 1
+      if (scannedProducts > 5000 || names.length >= 20) break outer
+      if (getModelSignature(getEffectiveThingModel(product)) === signature) continue
+      if (seen.has(product.id)) continue
+      const hasSelected = (product.devices || []).some((device) =>
+        activeTab.value === 'event'
+          ? device.eventSelected !== false
+          : device.propertySelected !== false,
+      )
+      if (!hasSelected) continue
+      seen.add(product.id)
+      names.push(
+        `${system.name || '未命名系统'} / ${product.name || product.productId || '未命名产品'}`,
+      )
+    }
   }
-  return names.join('、')
+  return names
 })
+const incompatibleTargetNames = computed(() => incompatibleTargets.value.join('、'))
 
 const storage = reactive({
   mode: 'loading',
@@ -186,7 +202,8 @@ watch(
   () => {
     if (!storeLoaded) return
     clearTimeout(saveTimer)
-    saveTimer = setTimeout(flushSave, 400)
+    const delay = hierarchyStats.value.deviceCount > 50000 ? 5000 : 400
+    saveTimer = setTimeout(flushSave, delay)
   },
   { deep: true },
 )
@@ -411,6 +428,9 @@ onBeforeUnmount(() => clearTimeout(tokenTimer))
 const lastResult = ref(null)
 const sending = ref(false)
 const sendingCount = ref(0)
+const dispatchProgress = reactive({ done: 0, total: 0 })
+const concurrency = ref(DEFAULT_CONCURRENCY)
+const activeDispatch = { kind: '', trigger: '', controller: null }
 
 function kindLabelOf(kind) {
   return kind === 'event' ? '设备事件上报' : '设备属性上报'
@@ -456,16 +476,51 @@ async function sendToTarget(target, kind, payload) {
   }
 }
 
+function* iterateSelectedTargets(kind) {
+  for (const system of systems) {
+    for (const product of system.products || []) {
+      for (const device of product.devices || []) {
+        const selected =
+          kind === 'event' ? device.eventSelected !== false : device.propertySelected !== false
+        if (selected) yield createTargetConfig(system, product, device)
+      }
+    }
+  }
+}
+
+function shouldRetryResult(result) {
+  const failure = result?.failure
+  if (!failure) return false
+  if (failure.code === 'NETWORK_ERROR' || failure.code === 'TIMEOUT') return true
+  const status = Number(result?.httpStatus)
+  return status === 429 || status >= 500
+}
+
+function abortDispatch() {
+  activeDispatch.controller?.abort()
+}
+
 async function dispatchReport({ kind, payload, trigger = 'manual' }) {
   if (sending.value) return false
-  const targets = collectSelectedTargets(systems, kind)
-  if (!targets.length) return false
+  const total = selectedCountOfKind(kind)
+  if (!total) return false
+
+  const controller = new AbortController()
   sending.value = true
-  sendingCount.value = targets.length
+  sendingCount.value = total
+  dispatchProgress.done = 0
+  dispatchProgress.total = total
+  activeDispatch.kind = kind
+  activeDispatch.trigger = trigger
+  activeDispatch.controller = controller
+
   const startedAt = Date.now()
+  const failures = []
+  const samples = []
   try {
-    const items = await Promise.all(
-      targets.map(async (target) => ({
+    const summary = await runLimited(
+      () => iterateSelectedTargets(kind),
+      async (target) => ({
         platformId: target.id,
         targetId: target.id,
         platformName: target.name,
@@ -477,19 +532,44 @@ async function dispatchReport({ kind, payload, trigger = 'manual' }) {
         productId: target.productId,
         baseUrl: target.baseUrl,
         result: await sendToTarget(target, kind, payload),
-      })),
+      }),
+      {
+        concurrency: concurrency.value,
+        signal: controller.signal,
+        maxRetries: DISPATCH_MAX_RETRIES,
+        retryDelayMs: DISPATCH_RETRY_DELAY_MS,
+        shouldRetry: (entry) => shouldRetryResult(entry.result),
+        onSettled: (entry) => {
+          dispatchProgress.done += 1
+          if (!entry.result.ok) {
+            if (failures.length < DISPATCH_DETAIL_LIMIT) failures.push(entry)
+          } else if (samples.length < DISPATCH_DETAIL_LIMIT) {
+            samples.push(entry)
+          }
+        },
+      },
     )
+
+    const items = [...failures, ...samples]
     lastResult.value = {
       kind,
       kindLabel: kindLabelOf(kind),
       at: new Date(),
       durationMs: Math.max(0, Date.now() - startedAt),
       trigger,
+      total,
+      okCount: summary.okCount,
+      failCount: summary.failCount,
+      aborted: summary.aborted,
       items,
+      truncated: total > items.length,
     }
     return true
   } finally {
     sending.value = false
+    activeDispatch.kind = ''
+    activeDispatch.trigger = ''
+    activeDispatch.controller = null
   }
 }
 
@@ -499,6 +579,21 @@ function handleSend({ kind, payload }) {
 
 const propertyPanelRef = ref(null)
 const eventPanelRef = ref(null)
+
+function buildBatchPayload() {
+  const kind = activeTab.value
+  const panel = kind === 'event' ? eventPanelRef.value : propertyPanelRef.value
+  if (!panel || typeof panel.buildPayload !== 'function') {
+    return { payload: null, error: '表单尚未就绪' }
+  }
+  const built =
+    kind === 'event' ? panel.buildPayload() : panel.buildPayload({ now: new Date() })
+  return {
+    payload: built?.payload || null,
+    error: built?.error || '',
+    eventIdentifier: kind === 'event' ? eventPanelRef.value?.getEventIdentifier?.() || '' : '',
+  }
+}
 
 function createScheduleState() {
   return {
@@ -609,6 +704,9 @@ function stopSchedule(kind) {
   schedule.running = false
   schedule.nextAt = null
   schedule.lastSkipReason = ''
+  if (sending.value && activeDispatch.kind === kind && activeDispatch.trigger === 'schedule') {
+    abortDispatch()
+  }
   stopTickerIfIdle()
 }
 
@@ -625,6 +723,7 @@ onBeforeUnmount(() => {
     clearInterval(scheduleTimer)
     scheduleTimer = null
   }
+  abortDispatch()
   if (saveTimer) flushSave()
 })
 
@@ -799,10 +898,24 @@ function onTabKeydown(event) {
           />
         </section>
 
+        <BatchPanel
+          :system-id="activeSystem?.id || ''"
+          :system-name="activeSystem?.name || ''"
+          :product-row-id="activeProduct?.id || ''"
+          :product-name="activeProduct?.name || activeProduct?.productId || ''"
+          :devices="activeDevices"
+          :kind="activeTab"
+          :build-payload="buildBatchPayload"
+        />
+
         <ResponsePanel
           :result="lastResult"
           :loading="sending"
           :loading-count="sendingCount"
+          :progress="dispatchProgress"
+          :concurrency="concurrency"
+          @abort="abortDispatch"
+          @update:concurrency="concurrency = $event"
         />
       </section>
     </main>
@@ -812,7 +925,7 @@ function onTabKeydown(event) {
         <span class="storage-dot" aria-hidden="true"></span>
         {{ storageLabel }}
       </span>
-      <span>Token 与签名均在浏览器本地完成，产品 Key 不会随请求发送。</span>
+      <span>手动发送在浏览器本地签名；服务端批量上报由本机服务签名，产品 Key 都不会随请求发送。</span>
       <span>多系统 · 多产品 · 多设备独立推送 · Token 版本 2018-10-31 · 物模型版本 {{ THING_MODEL_VERSION }}</span>
     </footer>
   </div>

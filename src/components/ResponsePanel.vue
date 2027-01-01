@@ -1,5 +1,6 @@
 <script setup>
 import { computed } from 'vue'
+import { CONCURRENCY_OPTIONS } from '../config.js'
 import { getPlatformHost } from '../platforms.js'
 
 const props = defineProps({
@@ -15,14 +16,48 @@ const props = defineProps({
     type: Number,
     default: 0,
   },
+  progress: {
+    type: Object,
+    default: null,
+  },
+  concurrency: {
+    type: Number,
+    default: 8,
+  },
 })
 
+const emit = defineEmits(['abort', 'update:concurrency'])
+
 const items = computed(() => (Array.isArray(props.result?.items) ? props.result.items : []))
-const successCount = computed(() => items.value.filter((item) => item.result?.ok).length)
+const totalCount = computed(() =>
+  Number.isFinite(Number(props.result?.total)) && Number(props.result?.total) > 0
+    ? Number(props.result.total)
+    : items.value.length,
+)
+const successCount = computed(() => {
+  if (props.result && Number.isFinite(Number(props.result.okCount))) {
+    return Number(props.result.okCount)
+  }
+  return items.value.filter((item) => item.result?.ok).length
+})
+const failCount = computed(() => Math.max(0, totalCount.value - successCount.value))
+const isTruncated = computed(() => Boolean(props.result?.truncated))
 const batchKey = computed(() => new Date(props.result?.at ?? 0).getTime())
 
+const progressPercent = computed(() => {
+  const total = Number(props.progress?.total) || 0
+  if (!total) return 0
+  const done = Math.min(total, Number(props.progress?.done) || 0)
+  return Math.max(0, Math.min(100, Math.round((done / total) * 100)))
+})
+
+function onConcurrencyChange(event) {
+  emit('update:concurrency', Number(event.target.value))
+}
+
 const batchStatus = computed(() => {
-  const total = items.value.length
+  if (props.result?.aborted) return { text: '已取消', cls: 'is-partial' }
+  const total = totalCount.value
   const ok = successCount.value
   if (total <= 1) {
     return ok === 1 ? { text: '上报成功', cls: 'is-ok' } : { text: '上报失败', cls: 'is-error' }
@@ -95,9 +130,18 @@ function transportNote(result) {
     <header class="panel-head">
       <div>
         <h2 class="panel-title">上报结果</h2>
-        <p class="panel-subtitle">按目标设备展示最近一次推送的请求与响应</p>
+        <p class="panel-subtitle">受限并发推送，按目标设备展示请求与响应（明细最多 80 条）</p>
       </div>
-      <span v-if="result && !loading" class="status-badge" :class="batchStatus.cls">
+      <div class="head-actions">
+        <label class="concurrency-control" title="同时进行的请求数；过大可能触发平台限流">
+          并发
+          <select :value="concurrency" :disabled="loading" @change="onConcurrencyChange">
+            <option v-for="option in CONCURRENCY_OPTIONS" :key="option" :value="option">
+              {{ option }}
+            </option>
+          </select>
+        </label>
+        <span v-if="result && !loading" class="status-badge" :class="batchStatus.cls">
         <svg v-if="batchStatus.cls === 'is-ok'" viewBox="0 0 16 16" aria-hidden="true">
           <circle cx="8" cy="8" r="6.6" fill="none" stroke="currentColor" stroke-width="1.5" />
           <path d="m4.8 8.2 2.2 2.2 4.3-4.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
@@ -111,16 +155,32 @@ function transportNote(result) {
           <path d="M8 4.6v4.2M8 11.1v.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
         </svg>
         {{ batchStatus.text }}
-      </span>
+        </span>
+      </div>
     </header>
 
     <div class="panel-body">
       <div v-if="loading" class="loading-state" role="status">
         <span class="spinner is-dark" aria-hidden="true"></span>
-        <div>
-          <strong>{{ loadingCount > 1 ? `正在向 ${loadingCount} 台设备发送请求…` : '正在发送请求…' }}</strong>
-          <p>并行等待各目标设备返回结果</p>
+        <div class="loading-copy">
+          <strong>
+            {{ loadingCount > 1 ? `正在向 ${loadingCount} 台设备并发上报…` : '正在发送请求…' }}
+          </strong>
+          <p>
+            已完成 {{ progress?.done || 0 }} / {{ progress?.total || loadingCount }} 台 · 并发
+            {{ concurrency }} · 网络错误自动退避重试
+          </p>
+          <div
+            class="progress-track"
+            role="progressbar"
+            :aria-valuenow="progressPercent"
+            aria-valuemin="0"
+            aria-valuemax="100"
+          >
+            <span class="progress-fill" :style="{ width: `${progressPercent}%` }"></span>
+          </div>
         </div>
+        <button type="button" class="abort-btn" @click="emit('abort')">取消发送</button>
       </div>
 
       <div v-else-if="!result" class="empty-state">
@@ -140,9 +200,15 @@ function transportNote(result) {
         <div class="metrics">
           <span
             class="metric-chip"
-            :class="successCount === items.length ? 'is-ok' : successCount > 0 ? 'is-warn' : 'is-error'"
+            :class="successCount === totalCount ? 'is-ok' : successCount > 0 ? 'is-warn' : 'is-error'"
           >
-            成功 <strong>{{ successCount }} / {{ items.length }}</strong>
+            成功 <strong>{{ successCount }} / {{ totalCount }}</strong>
+          </span>
+          <span v-if="failCount > 0" class="metric-chip is-error">
+            失败 <strong>{{ failCount }}</strong>
+          </span>
+          <span v-if="result.aborted" class="metric-chip is-warn">
+            已取消 <strong>是</strong>
           </span>
           <span class="metric-chip">
             总耗时 <strong>{{ result.durationMs }} ms</strong>
@@ -159,6 +225,10 @@ function transportNote(result) {
           </span>
           <span v-if="formattedTime" class="metric-time">{{ formattedTime }}</span>
         </div>
+
+        <p v-if="isTruncated" class="truncate-note">
+          共 {{ totalCount }} 台设备，为保证界面流畅，明细仅展示前 {{ items.length }} 条（失败优先，最多 80 条）。
+        </p>
 
         <div class="result-list">
           <article
@@ -297,6 +367,86 @@ function transportNote(result) {
   margin: 2px 0 0;
   color: var(--ink-faint);
   font-size: 12.5px;
+}
+
+.loading-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.progress-track {
+  height: 5px;
+  margin-top: 8px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--line);
+}
+
+.progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--brand), #4f9df7);
+  transition: width 0.2s ease;
+}
+
+.abort-btn {
+  flex: none;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid #f2c3ca;
+  border-radius: 9px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.abort-btn:hover {
+  border-color: var(--danger);
+}
+
+.head-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.concurrency-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ink-faint);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.concurrency-control select {
+  height: 27px;
+  padding: 0 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: #fff;
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+
+.concurrency-control select:focus {
+  border-color: #9bbbf2;
+  outline: none;
+}
+
+.truncate-note {
+  margin: 10px 0 0;
+  padding: 7px 10px;
+  border: 1px solid #f0d7ad;
+  border-radius: 9px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 11.5px;
+  line-height: 1.55;
 }
 
 .empty-state {

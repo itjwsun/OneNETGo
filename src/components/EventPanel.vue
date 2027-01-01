@@ -134,7 +134,7 @@ function buildPayload({ regenerateRandom = false } = {}) {
 
 const formResult = computed(() => buildPayload())
 
-defineExpose({ buildPayload })
+defineExpose({ buildPayload, getEventIdentifier: () => selectedEventId.value })
 
 const previewPayload = computed(() => formResult.value.payload)
 const formError = computed(() => formResult.value.error)

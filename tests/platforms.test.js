@@ -4,7 +4,6 @@ import { DEFAULT_SYSTEM } from '../src/config.js'
 import {
   STORAGE_KEY,
   STORAGE_VERSION,
-  collectTargets,
   createDefaultSystem,
   createDevice,
   createProduct,
@@ -23,6 +22,16 @@ import {
   getEffectiveThingModel,
   parseThingModelJson,
 } from '../src/thingModel.js'
+
+function collectTargets(systems) {
+  const list = []
+  for (const system of systems) {
+    for (const product of system.products) {
+      for (const device of product.devices) list.push(createTargetConfig(system, product, device))
+    }
+  }
+  return list
+}
 
 function memoryStorage(initial = {}) {
   const map = new Map(Object.entries(initial))
@@ -64,7 +73,7 @@ describe('多系统 / 多产品 / 多设备配置与持久化', () => {
       assert.equal(system.products[0].productId, DEFAULT_SYSTEM.products[0].productId)
       assert.equal(system.products[0].devices.length, 1)
       assert.equal(system.products[0].devices[0].deviceName, DEFAULT_SYSTEM.products[0].deviceName)
-      assert.equal(system.products[0].devices[0].selected, true)
+      assert.equal(system.products[0].devices[0].propertySelected, true)
     }
   })
 
@@ -105,7 +114,7 @@ describe('多系统 / 多产品 / 多设备配置与持久化', () => {
     assert.equal(product.thingModel, null)
     assert.equal(product.devices.length, 1)
     assert.equal(product.devices[0].deviceName, '')
-    assert.equal(product.devices[0].selected, true)
+    assert.equal(product.devices[0].propertySelected, true)
 
     const fallback = normalizeSystem(
       {
@@ -126,12 +135,12 @@ describe('多系统 / 多产品 / 多设备配置与持久化', () => {
     assert.equal(fallbackProduct.method, 'sha1')
     assert.equal(fallbackProduct.ttlSeconds, 3600)
     assert.equal(fallbackProduct.devices[0].deviceName, 'dev')
-    assert.equal(fallbackProduct.devices[0].selected, false)
-    assert.equal(fallbackProduct.devices[1].selected, true)
+    assert.equal(fallbackProduct.devices[0].propertySelected, false)
+    assert.equal(fallbackProduct.devices[1].propertySelected, true)
     assert.notEqual(fallbackProduct.devices[0].id, fallbackProduct.devices[1].id)
 
     assert.ok(normalizeDevice(null).id)
-    assert.equal(normalizeDevice({ selected: false }).selected, false)
+    assert.equal(normalizeDevice({ selected: false }).propertySelected, false)
   })
 
   it('createSystem / createProduct / createDevice 与默认系统返回独立配置', () => {
@@ -154,7 +163,7 @@ describe('多系统 / 多产品 / 多设备配置与持久化', () => {
 
     const createdDevice = createDevice({ deviceName: 'dev-a' })
     assert.equal(createdDevice.deviceName, 'dev-a')
-    assert.equal(createdDevice.selected, true)
+    assert.equal(createdDevice.propertySelected, true)
     assert.notEqual(createdDevice.id, createdProduct.devices[0].id)
 
     const first = createDefaultSystem()
@@ -356,7 +365,7 @@ describe('多系统 / 多产品 / 多设备配置与持久化', () => {
     assert.equal(first.products[0].method, 'sha256')
     assert.equal(first.products[0].ttlSeconds, 600)
     assert.equal(first.products[0].devices[0].deviceName, 'dev-old-a')
-    assert.equal(first.products[0].devices[0].selected, true)
+    assert.equal(first.products[0].devices[0].propertySelected, true)
     assert.equal(loaded.activeProductId, second.products[0].id)
     assert.equal(loaded.activeDeviceId, second.products[0].devices[0].id)
 
@@ -366,7 +375,7 @@ describe('多系统 / 多产品 / 多设备配置与持久化', () => {
     assert.equal(second.products[0].method, 'sha1')
     assert.equal(second.products[0].ttlSeconds, 3600)
     assert.equal(second.products[0].thingModel, null)
-    assert.equal(second.products[0].devices[0].selected, false)
+    assert.equal(second.products[0].devices[0].propertySelected, false)
     assert.equal(getEffectiveThingModel(second.products[0]), BUILTIN_THING_MODEL)
     assert.equal(getEffectiveThingModel(first.products[0]), BUILTIN_THING_MODEL)
   })
@@ -517,33 +526,35 @@ describe('多系统 / 多产品 / 多设备配置与持久化', () => {
     assert.equal(first.method, 'sha256')
     assert.equal(first.ttlSeconds, 1800)
     assert.deepEqual(first.thingModel, uploaded)
-    assert.equal(first.selected, true)
+    assert.equal(first.propertySelected, true)
 
     const fallbackNames = targets[2]
     assert.equal(fallbackNames.name, '未命名设备')
     assert.equal(fallbackNames.label, '一号系统 / 产品 2 / 未命名设备')
     assert.equal(fallbackNames.productName, '产品 2')
     assert.equal(fallbackNames.productContext, '一号系统 / 产品 2')
-    assert.equal(fallbackNames.selected, true)
+    assert.equal(fallbackNames.propertySelected, true)
 
     const unnamedSystem = targets[3]
     assert.equal(unnamedSystem.systemName, '系统 2')
     assert.equal(unnamedSystem.productName, '产品 1')
     assert.equal(unnamedSystem.label, '系统 2 / 产品 1 / device-four')
-    assert.equal(unnamedSystem.selected, false)
+    assert.equal(unnamedSystem.propertySelected, false)
     assert.equal(unnamedSystem.thingModel, null)
 
     assert.deepEqual(getHierarchyStats(systems), {
       systemCount: 2,
       productCount: 3,
       deviceCount: 4,
-      selectedDeviceCount: 2,
+      selectedPropertyCount: 2,
+      selectedEventCount: 2,
     })
     assert.deepEqual(getHierarchyStats(null), {
       systemCount: 0,
       productCount: 0,
       deviceCount: 0,
-      selectedDeviceCount: 0,
+      selectedPropertyCount: 0,
+      selectedEventCount: 0,
     })
   })
 
